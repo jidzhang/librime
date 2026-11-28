@@ -7,6 +7,10 @@
 // 2011-07-10 GONG Chen <chen.sst@gmail.com>
 //
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <sstream>
 #include <stack>
 #include <cmath>
 #include <boost/algorithm/string/join.hpp>
@@ -309,6 +313,8 @@ class ScriptTranslation : public Translation {
                      const an<QueryResult>& query_result);
   WordGraph PrepareForMakingSentence(Dictionary* dict,
                                      UserDictionary* user_dict);
+  // 组句用完后把词图记进跨帧记忆（见 .cpp 同名注释）。
+  void RememberSentenceGraph(const WordGraph& graph, UserDictionary* user_dict);
   an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
   deque<an<Sentence>> MakeSentences(Dictionary* dict,
                                     UserDictionary* user_dict);
@@ -1078,24 +1084,302 @@ void ScriptTranslation::EnrollEntries(
   }
 }
 
+// ===== 组句词图的跨帧记忆 =====
+//
+// 组句前要把音节图上每一对 (起点, 终点) 的词条查出来（静态词典一遍、用户
+// 词典一遍），这是逐键开销的大头，长句时随长度平方增长。连续往下敲时，新
+// 输入是旧输入后面多几个字母：如果新音节图里"终点落在某一旧帧末尾之前"的
+// 边与那一帧逐条相同，这些终点的词条就与那一帧逐位相同，直接拿来用，只查
+// 终点在旧末尾之后的。
+//
+// 为什么留几帧而不是只留上一帧：音节图有全局剪枝（末尾是不是完整音节决定
+// 整图的缩写边留不留），相邻两帧的旧部分常常对不上，隔一两帧才又一样。
+//
+// 复用前逐项核对（任何一条不满足就不用这一帧，结果与不开记忆时相同）：
+//   1. 段起点相同，且新输入以旧输入为前缀（中间插字、回删、换段都不满足）；
+//   2. 挂没挂用户词典没变；挂了的话 tick 没变（用户词条的权重含时间衰减）；
+//   3. 新音节图里"终点 < 旧末尾"的全部边与旧帧逐条相同（起点、终点、音节、
+//      类型、纠错标记、可信度）。静态词典与用户词典的查询只读这些，所以
+//      输入相同、输出必然相同。
+// RIME_VERIFY_SENTENCE_MEMO=1 时每帧同时全量重查一遍逐项比对，不一致写 ERROR。
+
+namespace {
+
+using SentenceMemo = ScriptTranslator::SentenceGraphMemo;
+
+bool sentence_memo_verify() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("RIME_VERIFY_SENTENCE_MEMO");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return enabled;
+}
+
+// 音节图里"起点 < from_limit"的全部边（终点不限），保持 indices 本来的次序
+// （起点、音节有序，同一 (起点, 音节) 下保持向量原序）。
+void collect_edge_marks(const SyllableGraph& graph,
+                        size_t from_limit,
+                        vector<SentenceMemo::EdgeMark>& marks) {
+  marks.clear();
+  for (const auto& from : graph.indices) {
+    if (from.first >= from_limit)
+      break;
+    for (const auto& spelling : from.second) {
+      for (const auto* p : spelling.second) {
+        marks.push_back({from.first, p->end_pos, spelling.first, (int)p->type,
+                         p->is_correction, p->credibility});
+      }
+    }
+  }
+}
+
+// 两个按起点排好的边表从哪个位置开始对不上（取最小的那个位置）；全同返回
+// fallback。终点 <= e 的词条只读"起点 <= e"的边，所以这个位置之前的终点
+// 都可以复用。
+size_t reusable_upto(const vector<SentenceMemo::EdgeMark>& a,
+                     const vector<SentenceMemo::EdgeMark>& b,
+                     size_t fallback) {
+  size_t i = 0, j = 0, limit = fallback;
+  while (i < a.size() || j < b.size()) {
+    const size_t p = i < a.size() ? a[i].from : b[j].from;
+    const size_t q = j < b.size() ? b[j].from : a[i].from;
+    const size_t at = (std::min)(p, q);
+    size_t i2 = i, j2 = j;
+    while (i2 < a.size() && a[i2].from == at) ++i2;
+    while (j2 < b.size() && b[j2].from == at) ++j2;
+    if (i2 - i != j2 - j ||
+        !std::equal(a.begin() + i, a.begin() + i2, b.begin() + j)) {
+      limit = (std::min)(limit, at);
+    }
+    i = i2;
+    j = j2;
+  }
+  return limit;
+}
+
+bool same_entry(const an<DictEntry>& a, const an<DictEntry>& b) {
+  if (!a || !b) return a == b;
+  return a->text == b->text && a->comment == b->comment &&
+         a->code == b->code && a->weight == b->weight &&
+         a->commit_count == b->commit_count &&
+         a->quality_len == b->quality_len &&
+         a->matching_code_size == b->matching_code_size;
+}
+
+// 调试核对：两个词图逐项比较（键集合 + 每格词条），返回是否一致。
+bool word_graph_equals(const WordGraph& one,
+                       const WordGraph& other,
+                       string* first_diff) {
+  auto i = one.begin();
+  auto j = other.begin();
+  while (i != one.end() && j != other.end()) {
+    if (i->first != j->first) {
+      *first_diff = "start " + std::to_string(i->first) + " vs " +
+                    std::to_string(j->first);
+      return false;
+    }
+    auto p = i->second.begin();
+    auto q = j->second.begin();
+    while (p != i->second.end() && q != j->second.end()) {
+      if (p->first != q->first || p->second.size() != q->second.size()) {
+        *first_diff = "end " + std::to_string(p->first) + "/" +
+                      std::to_string(p->second.size()) + " vs " +
+                      std::to_string(q->first) + "/" +
+                      std::to_string(q->second.size()) + " at start " +
+                      std::to_string(i->first);
+        return false;
+      }
+      for (size_t k = 0; k < p->second.size(); ++k) {
+        if (!same_entry(p->second[k], q->second[k])) {
+          *first_diff = "entry " + std::to_string(k) + " at [" +
+                        std::to_string(i->first) + "," +
+                        std::to_string(p->first) + "]";
+          return false;
+        }
+      }
+      ++p;
+      ++q;
+    }
+    if (p != i->second.end() || q != j->second.end()) {
+      *first_diff = "end list length differs at start " +
+                    std::to_string(i->first);
+      return false;
+    }
+    ++i;
+    ++j;
+  }
+  if (i != one.end() || j != other.end()) {
+    *first_diff = "start list length differs";
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 WordGraph ScriptTranslation::PrepareForMakingSentence(
     Dictionary* dict,
     UserDictionary* user_dict) {
   const int kMaxSyllablesForUserPhraseQuery = 5;
   const auto& syllable_graph = syllabifier_->syllable_graph();
-  WordGraph graph;
-  for (const auto& x : syllable_graph.edges) {
-    auto& same_start_pos = graph[x.first];
-    if (user_dict) {
+  const string& input = syllabifier_->input();
+  const size_t length = syllable_graph.interpreted_length;
+
+  auto enroll = [&](WordGraph& graph, size_t skip_end_below) {
+    QueryBounds bounds;
+    bounds.min_end_pos = skip_end_below;
+    for (const auto& x : syllable_graph.edges) {
+      auto& same_start_pos = graph[(int)x.first];
+      if (user_dict) {
+        EnrollEntries(same_start_pos,
+                      user_dict->Lookup(syllable_graph, x.first,
+                                        kMaxSyllablesForUserPhraseQuery, 0,
+                                        0.0, skip_end_below));
+      }
+      // merge lookup results
       EnrollEntries(same_start_pos,
-                    user_dict->Lookup(syllable_graph, x.first,
-                                      kMaxSyllablesForUserPhraseQuery));
+                    dict->Lookup(syllable_graph, x.first,
+                                 &translator_->blacklist(), false, 0.0,
+                                 skip_end_below, skip_end_below ? &bounds : nullptr));
     }
-    // merge lookup results
-    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first,
-                                               &translator_->blacklist()));
+  };
+
+  // 能接着用的那一帧（见本节开头的三条）。
+  SentenceMemo* reuse = nullptr;
+  size_t reuse_upto = 0;
+  const uint64_t tick_before = user_dict ? user_dict->tick() : 0;
+  vector<SentenceMemo::EdgeMark> marks;
+  for (auto& memo : translator_->sentence_memos_) {
+    if (!memo.valid || memo.start != start_ ||
+        memo.has_user_dict != !!user_dict ||
+        (user_dict && memo.user_tick != tick_before) ||
+        input.size() <= memo.input.size() || length < memo.length) {
+      continue;
+    }
+    if (input.compare(0, memo.input.size(), memo.input) != 0)
+      continue;
+    collect_edge_marks(syllable_graph, memo.length, marks);
+    reuse_upto = reusable_upto(memo.edges, marks, memo.length);
+    if (reuse_upto > 0) {
+      reuse = &memo;
+      break;
+    }
+  }
+
+  WordGraph graph;
+  const bool reused = reuse != nullptr;
+  if (reused) {
+    for (const auto& x : syllable_graph.edges) {
+      auto found = reuse->graph.find((int)x.first);
+      if (found == reuse->graph.end())
+        continue;
+      auto& target = graph[(int)x.first];
+      for (const auto& y : found->second) {
+        if (y.first >= 0 && (size_t)y.first < reuse_upto && !y.second.empty())
+          target[y.first] = y.second;
+      }
+    }
+  }
+  enroll(graph, reused ? reuse_upto : 0);
+
+  // 查新终点的途中用户词典 tick 变了（别的进程刚提交过）：新旧词条的时间
+  // 衰减口径不一，整帧重来。
+  if (reused && user_dict && user_dict->tick() != tick_before) {
+    graph.clear();
+    enroll(graph, 0);
+  }
+  if (sentence_memo_verify()) {
+    WordGraph full;
+    enroll(full, 0);
+    string diff;
+    if (!word_graph_equals(graph, full, &diff)) {
+      LOG(ERROR) << "sentence graph memo mismatch: " << diff << " input='"
+                 << input << "' (memo input '" << (reuse ? reuse->input : string())
+                 << "', reused=" << reused
+                 << ", user=" << !!user_dict << ")";
+      // 诊断：列出两边不一致的格子（终点、词条数、各自前几个词/权重×1000）。
+      auto describe = [&](const WordGraph& g, int s, int e) -> string {
+        auto x = g.find(s);
+        if (x == g.end()) return "(start absent)";
+        auto y = x->second.find(e);
+        if (y == x->second.end()) return "(absent)";
+        string t = std::to_string(y->second.size()) + ":";
+        for (const auto& item : y->second) {
+          t += (item ? item->text : string("?")) + "/" +
+               std::to_string((long)(item->weight * 1000));
+          if (item) {
+            vector<string> syl;
+            if (dict->Decode(item->code, &syl))
+              for (const auto& u : syl) t += "." + u;
+          }
+          t += " ";
+        }
+        return t;
+      };
+      std::set<std::pair<int, int>> cells;
+      for (const auto& x : graph)
+        for (const auto& y : x.second) cells.insert({x.first, y.first});
+      for (const auto& x : full)
+        for (const auto& y : x.second) cells.insert({x.first, y.first});
+      std::ostringstream line;
+      int shown = 0;
+      for (const auto& c : cells) {
+        const DictEntryList* li = nullptr;
+        const DictEntryList* lf = nullptr;
+        auto xi = graph.find(c.first);
+        if (xi != graph.end()) {
+          auto yi = xi->second.find(c.second);
+          if (yi != xi->second.end()) li = &yi->second;
+        }
+        auto xf = full.find(c.first);
+        if (xf != full.end()) {
+          auto yf = xf->second.find(c.second);
+          if (yf != xf->second.end()) lf = &yf->second;
+        }
+        const bool same = li && lf && li->size() == lf->size() &&
+                          std::equal(li->begin(), li->end(), lf->begin(), same_entry);
+        if (!same && shown++ < 10) {
+          line << " [" << c.first << "," << c.second << "]{"
+               << (li ? "reuse" : "new") << "} inc=" << describe(graph, c.first, c.second)
+               << " full=" << describe(full, c.first, c.second);
+        }
+      }
+      LOG(ERROR) << "memo cells (" << (reuse ? reuse->length : 0) << "): "
+                 << line.str().substr(0, 1400);
+      graph = full;
+    }
   }
   return graph;
+}
+
+void ScriptTranslation::RememberSentenceGraph(const WordGraph& graph,
+                                              UserDictionary* user_dict) {
+  const auto& syllable_graph = syllabifier_->syllable_graph();
+  const size_t length = syllable_graph.interpreted_length;
+  auto& memos = translator_->sentence_memos_;
+  if (memos.empty())
+    memos.resize(4);
+  // 轮转使用（每帧换一个槽，槽里是最近几帧）。
+  size_t slot = translator_->sentence_memo_next_++;
+  if (translator_->sentence_memo_next_ >= memos.size())
+    translator_->sentence_memo_next_ = 0;
+  SentenceMemo next;
+  next.input = syllabifier_->input();
+  next.start = start_;
+  next.length = length;
+  next.has_user_dict = !!user_dict;
+  next.user_tick = user_dict ? user_dict->tick() : 0;
+  collect_edge_marks(syllable_graph, length, next.edges);
+  // 只留终点 < length 的词条：终点正好落在输入末尾的边可能是"补全边"，
+  // 再往下敲会变。
+  for (const auto& x : graph) {
+    for (const auto& y : x.second) {
+      if (y.first >= 0 && (size_t)y.first < length && !y.second.empty())
+        next.graph[x.first][y.first] = y.second;
+    }
+  }
+  next.valid = true;
+  memos[slot] = std::move(next);
 }
 
 deque<an<Sentence>> ScriptTranslation::MakeSentences(
@@ -1107,6 +1391,7 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
       poet_->MakeSentences(graph, syllable_graph.interpreted_length,
                            translator_->GetPrecedingText(start_),
                            max_sentences_, sentence_cutoff_threshold_);
+  RememberSentenceGraph(graph, user_dict);
   for (auto& sentence : sentences) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);
@@ -1118,9 +1403,11 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
                                              UserDictionary* user_dict) {
   const auto& syllable_graph = syllabifier_->syllable_graph();
   WordGraph graph = PrepareForMakingSentence(dict, user_dict);
-  if (auto sentence =
-          poet_->MakeSentence(graph, syllable_graph.interpreted_length,
-                              translator_->GetPrecedingText(start_))) {
+  auto sentence =
+      poet_->MakeSentence(graph, syllable_graph.interpreted_length,
+                          translator_->GetPrecedingText(start_));
+  RememberSentenceGraph(graph, user_dict);
+  if (sentence) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);
     return sentence;

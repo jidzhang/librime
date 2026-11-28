@@ -50,6 +50,35 @@ class ScriptTranslator : public Translator,
                           const vector<an<Phrase>>& phrases);
   bool SaveCommitEntry(CommitEntry& commit_entry);
 
+  // 组句词图的跨帧记忆（见 script_translator.cc 同名注释）。连续往下敲时，
+  // 每隔一两帧音节图的旧部分与之前某一帧逐条相同，那帧算好的词条可以直接
+  // 拿来用，不必每个键把所有 (起点, 终点) 重查一遍。留最近几帧轮流用。
+  struct SentenceGraphMemo {
+    struct EdgeMark {
+      size_t from;
+      size_t to;
+      int32_t syllable;
+      int type;
+      bool is_correction;
+      double credibility;
+      bool operator==(const EdgeMark& o) const {
+        return from == o.from && to == o.to && syllable == o.syllable &&
+               type == o.type && is_correction == o.is_correction &&
+               credibility == o.credibility;
+      }
+    };
+    string input;                // 建立时的段内输入
+    size_t start = 0;            // 段起点
+    size_t length = 0;           // 建立时的 interpreted_length
+    uint64_t user_tick = 0;      // 建立时的用户词典 tick（词条权重含时间衰减）
+    bool has_user_dict = false;  // 建立时是否挂了用户词典
+    bool valid = false;
+    std::vector<EdgeMark> edges;  // 起点 < length 的全部边（indices 原序）
+    std::map<int, std::map<int, DictEntryList>> graph;  // 只含终点 < length
+  };
+  std::vector<SentenceGraphMemo> sentence_memos_;
+  size_t sentence_memo_next_ = 0;
+
   // options
   int max_homophones() const { return max_homophones_; }
   int spelling_hints() const { return spelling_hints_; }

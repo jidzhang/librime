@@ -56,6 +56,7 @@ using DictEntryCollector = map<size_t, DictEntryIterator>;
 class Config;
 class Schema;
 class EditDistanceCorrector;
+struct QueryBounds;
 struct SyllableGraph;
 struct Ticket;
 
@@ -76,7 +77,11 @@ class Dictionary : public Class<Dictionary, const Ticket&> {
       size_t start_pos,
       const hash_set<string>* blacklist = nullptr,
       bool predict_word = false,
-      double initial_credibility = 0.0);
+      double initial_credibility = 0.0,
+      size_t skip_end_below = 0,
+      const QueryBounds* bounds = nullptr);
+  // skip_end_below > 0：终点小于它的结果一律不收集（调用方已持有这些终点的
+  // 结果，见 ScriptTranslator 的组句词图跨帧记忆）。只省收集，不改其余结果。
   // if predictive is true, do an expand search with limit,
   // otherwise do an exact match.
   // return num of matching keys.

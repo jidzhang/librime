@@ -312,9 +312,11 @@ static void lookup_table(Table* table,
                          const SyllableGraph& syllable_graph,
                          size_t start_pos,
                          bool predict_word,
-                         double initial_credibility) {
+                         double initial_credibility,
+                         size_t skip_end_below,
+                         const QueryBounds* bounds) {
   TableQueryResult result;
-  if (!table->Query(syllable_graph, start_pos, &result)) {
+  if (!table->Query(syllable_graph, start_pos, &result, bounds)) {
     return;
   }
   // copy result
@@ -327,13 +329,15 @@ static void lookup_table(Table* table,
         do {
           dictionary::CodeMatch match = dictionary::match_extra_code(
               a.extra_code(), 0, syllable_graph, end_pos, predict_word);
-          if (!match.success)
+          if (!match.success || match.end_pos < skip_end_below)
             continue;
           size_t matching_code_size = a.index_code().size() + match.depth;
           (*collector)[match.end_pos].AddChunk(
               {table, a.code(), a.entry(), matching_code_size, cr, q});
         } while (a.Next());
       } else {
+        if (end_pos < skip_end_below)
+          continue;
         (*collector)[end_pos].AddChunk({table, a, cr, q});
       }
     }
@@ -344,7 +348,9 @@ an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
                                           size_t start_pos,
                                           const hash_set<string>* blacklist,
                                           bool predict_word,
-                                          double initial_credibility) {
+                                          double initial_credibility,
+                                          size_t skip_end_below,
+                                          const QueryBounds* bounds) {
   if (!loaded())
     return nullptr;
   auto collector = New<DictEntryCollector>();
@@ -352,7 +358,7 @@ an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
     if (!table->IsOpen())
       continue;
     lookup_table(table.get(), collector.get(), syllable_graph, start_pos,
-                 predict_word, initial_credibility);
+                 predict_word, initial_credibility, skip_end_below, bounds);
   }
   // for each group of equal code length, sort it and filter words.
   // prune empty iters upfront because it is assumed that each

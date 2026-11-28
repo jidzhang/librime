@@ -5,6 +5,9 @@
 // 2011-10-30 GONG Chen <chen.sst@gmail.com>
 //
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <cfloat>
 #include <cmath>
 #include <mutex>
@@ -36,6 +39,10 @@ struct DfsState {
   an<DbAccessor> accessor;
   string key;
   string value;
+  // CacheLookup 的音节码串缓冲：进递归追加、退递归截回，不每节点重建。
+  string code_prefix;
+  // CacheLookup 走的前缀树节点路径（根在前）。
+  std::vector<int32_t> trie_path;
 
   size_t depth() const { return code.size(); }
 
@@ -399,6 +406,7 @@ bool UserDictionary::BuildCache() {
     pending_.clear();
   cache_built_tick_ = tick_;
   cache_built_ = true;
+  BuildTrie();
   LOG(INFO) << "user dict cache rebuilt: " << cache_.size() << " entries, "
             << cache_blob_.size() << " bytes";
   return true;
@@ -427,6 +435,8 @@ void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
                                        double credibility,
                                        double quality_len,
                                        hash_map<int, DictEntryList>* result) {
+  if (end_pos < skip_end_below_)
+    return;
   auto e = New<DictEntry>();
   e->text = entry.text;
   e->commit_count = entry.commits;
@@ -449,6 +459,8 @@ void UserDictionary::RecruitPredictiveEntry(
     double credibility,
     double quality_len,
     hash_map<int, DictEntryList>* result) {
+  if (end_pos < skip_end_below_)
+    return;
   // Build numeric code from entry's string code
   vector<string> syllables = strings::split(std::string(entry.code), " ",
                                             strings::SplitBehavior::SkipToken);
@@ -471,6 +483,143 @@ void UserDictionary::RecruitPredictiveEntry(
   (*result)[end_pos].back()->matching_code_size = matching_code_size;
 }
 
+// ===== 待写入词条索引 =====
+//
+// 已提交的词条先进 pending_，攒到一千条才并进 cache_。CacheLookup 原先在
+// 每个图节点上把 pending_ 整表扫两遍（"有没有同码的新词""有没有更长的"），
+// 每次都是逐条字符串比较——正常使用时 pending_ 里有几百上千条，这一项占
+// 了长句逐键时间的一半以上，是"用着用着变慢"的主因。
+//
+// 这里给 pending_ 建两样东西：按码分桶（同码的新词一步取到）和升序码表
+// （"有没有更长的"二分一次）。按 pending_ 的条数/桶数没变就复用，变了
+// （新提交、清空、扩容）才重建。items 与 pending_ 的遍历顺序一致，所以
+// "按码取出的那批"与原先逐条扫表得到的序列同序，招募顺序不变。
+const UserDictionary::PendingIndex& UserDictionary::PendingIndexSnapshot() {
+  if (pending_index_.indexed_size == pending_.size() &&
+      pending_index_.indexed_buckets == pending_.bucket_count() &&
+      (pending_.empty() ? pending_index_.items.empty()
+                        : !pending_index_.items.empty())) {
+    return pending_index_;
+  }
+  PendingIndex fresh;
+  fresh.items.reserve(pending_.size());
+  fresh.codes.reserve(pending_.size());
+  for (const auto& kv : pending_) {
+    const size_t idx = fresh.items.size();
+    fresh.items.push_back(&kv.second);
+    fresh.by_code[kv.first.substr(0, kv.first.find('\t'))].push_back(idx);
+    fresh.codes.push_back(fresh.items.back()->code);
+  }
+  std::sort(fresh.codes.begin(), fresh.codes.end());
+  fresh.codes.erase(std::unique(fresh.codes.begin(), fresh.codes.end()),
+                    fresh.codes.end());
+  fresh.indexed_size = pending_.size();
+  fresh.indexed_buckets = pending_.bucket_count();
+  pending_index_ = std::move(fresh);
+  return pending_index_;
+}
+
+// ===== 用户词条音节前缀树 =====
+//
+// cache_ 按码串排好序后，"以某条音节路径为前缀的词条"是一段连续区间。把
+// 每条路径的区间 [lo, hi) 记成一棵前缀树，查找时沿图上的音节一步步下行，
+// 一步就定位到区间；走不通的路径直接跳过，不用再对整个 cache_ 二分。
+//
+// 码串每个音节后都带一个空格，所以"字符串前缀"就是"整音节前缀"，前缀树
+// 与原先的二分+前缀比较语义一致：区间里的词条恰好就是码串以该路径开头的
+// 那些词条，并且顺序相同。
+void UserDictionary::BuildTrie() {
+  trie_.clear();
+  trie_valid_ = false;
+  if (!table_)
+    return;
+  // 音节名 -> id 直接问词典（AppendSyllable 用的正是同一张表，两边必然对得上）。
+  hash_map<string, SyllableId> name_to_id;
+  for (SyllableId id = 0;; ++id) {
+    const string name = table_->GetSyllableById(id);
+    if (name.empty())
+      break;
+    name_to_id[name] = id;
+  }
+
+  trie_.emplace_back();  // 根
+  // self 节点对应的区间 [lo, hi)：全部词条的码都以 off 字节处为止的前缀开头。
+  std::function<void(int32_t, size_t, size_t, size_t)> build =
+      [&](int32_t self, size_t lo, size_t hi, size_t off) {
+        TrieNode node;
+        node.lo = lo;
+        node.hi = hi;
+        // 码长正好是 off 的词条就是"恰好等于这条路径"的那些，排序上排在最前。
+        size_t k = lo;
+        while (k < hi && cache_[k].code.size() <= off)
+          ++k;
+        size_t i = k;
+        while (i < hi) {
+          size_t t1 = off;
+          while (t1 < cache_[i].code.size() && cache_[i].code[t1] != ' ')
+            ++t1;
+          const std::string_view token = cache_[i].code.substr(off, t1 - off);
+          size_t j = i + 1;
+          while (j < hi && cache_[j].code.size() > t1 &&
+                 cache_[j].code[t1] == ' ' &&
+                 cache_[j].code.compare(off, t1 - off, token) == 0) {
+            ++j;
+          }
+          auto id = name_to_id.find(std::string(token));
+          node.ids.push_back(id != name_to_id.end() ? id->second : -1);
+          const int32_t child = static_cast<int32_t>(trie_.size());
+          trie_.emplace_back();
+          node.children.push_back(child);
+          build(child, i, j, t1 + 1);
+          i = j;
+        }
+        // 子节点按 id 升序排好供二分（区间是按码串顺序切的，与 id 顺序无关）。
+        vector<std::pair<SyllableId, int32_t>> by_id;
+        by_id.reserve(node.ids.size());
+        for (size_t c = 0; c < node.ids.size(); ++c)
+          by_id.emplace_back(node.ids[c], node.children[c]);
+        std::sort(by_id.begin(), by_id.end());
+        for (size_t c = 0; c < by_id.size(); ++c) {
+          node.ids[c] = by_id[c].first;
+          node.children[c] = by_id[c].second;
+        }
+        trie_[self] = std::move(node);
+      };
+  build(0, 0, cache_.size(), 0);
+  trie_valid_ = true;
+}
+
+int32_t UserDictionary::TrieChild(int32_t node, SyllableId id) const {
+  if (node < 0 || static_cast<size_t>(node) >= trie_.size())
+    return -1;
+  const auto& ids = trie_[node].ids;
+  auto it = std::lower_bound(ids.begin(), ids.end(), id);
+  if (it == ids.end() || *it != id)
+    return -1;
+  return trie_[node].children[it - ids.begin()];
+}
+
+// CacheLookup 用的定位：child >= 0 时就是 child 区间起点（= 第一个码 >= prefix
+// 的词条）；没有子节点时给父区间终点，后面的"等于/以 prefix 开头"判断自然
+// 全部落空（区间外第一条码不以父路径开头，更不会以 prefix 开头）。
+std::vector<UserDictionary::CacheEntry>::iterator UserDictionary::LowerBoundByTrie(
+    int32_t child,
+    int32_t parent) {
+  const size_t at = child >= 0 ? trie_[child].lo
+                  : parent >= 0 ? trie_[parent].hi
+                                : cache_.size();
+  return cache_.begin() + at;
+}
+
+// 调试核对开关：RIME_VERIFY_USER_TRIE=1 时每次定位都与真正的二分比一次。
+bool user_trie_verify() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("RIME_VERIFY_USER_TRIE");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return enabled;
+}
+
 // CacheLookup replaces DfsLookup when cache is available.
 // Instead of ForwardScan (DB jump) for each prefix, it binary-searches
 // the sorted cache_ array — O(log N) instead of O(DB_I/O) per prefix.
@@ -481,10 +630,19 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
   auto index = syll_graph.indices.find(current_pos);
   if (index == syll_graph.indices.end())
     return;
-  string prefix;
+  const size_t prefix_len = state->code_prefix.size();
+  struct PrefixRestore {
+    string& prefix;
+    size_t len;
+    ~PrefixRestore() { prefix.resize(len); }
+  } prefix_restore{state->code_prefix, prefix_len};
+  string& prefix = state->code_prefix;
+  const int32_t parent_node = trie_valid_ ? state->trie_path.back() : -1;
   for (const auto& spelling : index->second) {
     state->code.push_back(spelling.first);
-    if (!TranslateCodeToString(state->code, &prefix)) {
+    const int32_t child = TrieChild(parent_node, spelling.first);
+    if (!AppendSyllable(spelling.first, &prefix)) {
+      prefix.resize(prefix_len);
       state->code.pop_back();
       continue;
     }
@@ -500,10 +658,25 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
           (props->type == kNormalSpelling ? 1.0 : 0.0) *
               (end_pos - current_pos));
 
-      // binary search in cache for prefix
-      auto it = lower_bound(
-          cache_.begin(), cache_.end(), prefix,
-          [](const CacheEntry& e, const string& p) { return e.code < p; });
+      // cache_ 里第一个码 >= prefix 的位置：有前缀树就直接取区间起点，
+      // 没有才二分。后面的逐项比较照旧，所以两种走法结果相同。
+      auto it = trie_valid_ ? LowerBoundByTrie(child, parent_node)
+                            : lower_bound(cache_.begin(), cache_.end(), prefix,
+                                          [](const CacheEntry& e, const string& p) {
+                                            return e.code < p;
+                                          });
+      if (user_trie_verify() && !trie_valid_ && !cache_.empty()) {
+        LOG(ERROR) << "user trie not built (cache entries=" << cache_.size()
+                   << ")";
+      }
+      if (user_trie_verify()) {
+        auto ref = lower_bound(cache_.begin(), cache_.end(), prefix,
+                               [](const CacheEntry& e, const string& p) {
+                                 return e.code < p;
+                               });
+        if (ref != it)
+          LOG(ERROR) << "user trie lookup mismatch at '" << prefix << "'";
+      }
 
       // Helper lambda to reduce repeated parameters
       auto recruit = [&](const CacheEntry& entry) {
@@ -544,31 +717,36 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
         }
       }
       // add new entries from pending_ that aren't in cache
-      for (const auto& kv : pending_) {
-        const auto& p = kv.second;
-        if (p.code == prefix &&
-            (p.type == PendingUpdate::kAdd ||
-             p.type == PendingUpdate::kUpdate) &&
-            seen.find(p.text) == seen.end()) {
-          recruit({p.code, p.text, p.dee, p.commits, p.tick});
+      if (!pending_.empty()) {
+        const PendingIndex& pidx = PendingIndexSnapshot();
+        auto own = pidx.by_code.find(prefix);
+        if (own != pidx.by_code.end()) {
+          for (size_t idx : own->second) {
+            const auto& p = *pidx.items[idx];
+            if ((p.type == PendingUpdate::kAdd ||
+                 p.type == PendingUpdate::kUpdate) &&
+                seen.find(p.text) == seen.end()) {
+              recruit({p.code, p.text, p.dee, p.commits, p.tick});
+            }
+          }
         }
       }
 
       // recurse if longer codes exist (match or pending)
       bool has_longer = (it != cache_.end() && starts_with(it->code, prefix));
-      if (!has_longer) {
-        for (const auto& kv : pending_) {
-          const auto& p = kv.second;
-          if (p.code != prefix && starts_with(p.code, prefix)) {
-            has_longer = true;
-            break;
-          }
-        }
+      if (!has_longer && !pending_.empty()) {
+        const PendingIndex& pidx = PendingIndexSnapshot();
+        auto ci = std::lower_bound(pidx.codes.begin(), pidx.codes.end(), prefix);
+        if (ci != pidx.codes.end() && *ci == prefix)
+          ++ci;  // 等于 prefix 的不算"更长"
+        has_longer = ci != pidx.codes.end() && starts_with(*ci, prefix);
       }
       auto next_index = syll_graph.indices.find(end_pos);
       if (has_longer && next_index != syll_graph.indices.end() &&
           (!state->depth_limit || state->depth() < state->depth_limit)) {
+        state->trie_path.push_back(child);
         CacheLookup(syll_graph, end_pos, prefix, state);
+        state->trie_path.pop_back();
       }
       // predict word at end of input
       if (next_index == syll_graph.indices.end() &&
@@ -595,9 +773,20 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
           };
 
           // predictive entries from cache (longer codes only)
-          auto pred = lower_bound(
-              cache_.begin(), cache_.end(), prefix,
-              [](const CacheEntry& e, const string& p) { return e.code < p; });
+          auto pred = trie_valid_ ? LowerBoundByTrie(child, parent_node)
+                                  : lower_bound(cache_.begin(), cache_.end(), prefix,
+                                                [](const CacheEntry& e, const string& p) {
+                                                  return e.code < p;
+                                                });
+          if (user_trie_verify()) {
+            auto ref = lower_bound(cache_.begin(), cache_.end(), prefix,
+                                   [](const CacheEntry& e, const string& p) {
+                                     return e.code < p;
+                                   });
+            if (ref != pred)
+              LOG(ERROR) << "user trie predictive lookup mismatch at '" << prefix
+                         << "'";
+          }
           while (pred != cache_.end() && pred->code == prefix)
             ++pred;
           hash_set<std::string_view> seen_pred;
@@ -631,12 +820,25 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
             }
           }
           // predictive entries from pending_ not yet in cache
-          for (const auto& kv : pending_) {
-            const auto& p = kv.second;
-            if (p.code != prefix && starts_with(p.code, prefix) &&
-                seen_pred.find(p.text) == seen_pred.end() &&
-                p.type != PendingUpdate::kDelete) {
-              recruit_pred({p.code, p.text, p.dee, p.commits, p.tick});
+          if (!pending_.empty()) {
+            const PendingIndex& pidx = PendingIndexSnapshot();
+            // 码以 prefix 开头的那些，按 pending_ 的遍历顺序补招（与逐条扫表同序）。
+            vector<size_t> matched;
+            for (auto ci = std::lower_bound(pidx.codes.begin(), pidx.codes.end(),
+                                            prefix);
+                 ci != pidx.codes.end() && starts_with(*ci, prefix); ++ci) {
+              if (*ci == prefix)
+                continue;
+              const auto& idxs = pidx.by_code.find(*ci)->second;
+              matched.insert(matched.end(), idxs.begin(), idxs.end());
+            }
+            std::sort(matched.begin(), matched.end());
+            for (size_t idx : matched) {
+              const auto& p = *pidx.items[idx];
+              if (seen_pred.find(p.text) == seen_pred.end() &&
+                  p.type != PendingUpdate::kDelete) {
+                recruit_pred({p.code, p.text, p.dee, p.commits, p.tick});
+              }
             }
           }
         }
@@ -645,6 +847,7 @@ void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
       state->credibility.pop_back();
       state->quality_len.pop_back();
     }
+    prefix.resize(prefix_len);
     state->code.pop_back();
   }
 }
@@ -663,10 +866,16 @@ an<UserDictEntryCollector> UserDictionary::Lookup(
     size_t start_pos,
     size_t depth_limit,
     size_t predict_word_from_depth,
-    double initial_credibility) {
+    double initial_credibility,
+    size_t skip_end_below) {
   if (!table_ || !prism_ || !loaded() ||
       start_pos >= syll_graph.interpreted_length)
     return nullptr;
+  skip_end_below_ = skip_end_below;
+  struct SkipReset {
+    UserDictionary* self;
+    ~SkipReset() { self->skip_end_below_ = 0; }
+  } skip_reset{this};
   DfsState state;
   state.depth_limit = depth_limit;
   state.predict_word_from_depth = predict_word_from_depth;
@@ -675,6 +884,7 @@ an<UserDictEntryCollector> UserDictionary::Lookup(
   state.credibility.push_back(initial_credibility);
   state.quality_len.push_back(0.0);
   string prefix;
+  state.trie_path.push_back(0);
 #if RIME_USER_DICT_CACHE_ENABLED
   // Refresh when another UserDictionary instance changed the shared DB.
   if (!cache_built_ || cache_built_tick_ != tick_) {
@@ -958,6 +1168,23 @@ bool UserDictionary::CommitPendingTransaction() {
     return committed;
   }
   return false;
+}
+
+// 往 result 末尾追加一个音节的拼写（后带空格，与 TranslateCodeToString 同形）。
+bool UserDictionary::AppendSyllable(SyllableId syllable_id, string* result) {
+  if (!table_ || !result)
+    return false;
+  auto found = rev_syllabary_.find(syllable_id);
+  if (found == rev_syllabary_.end())
+    found = rev_syllabary_.emplace(
+        syllable_id, table_->GetSyllableById(syllable_id)).first;
+  if (found->second.empty()) {
+    LOG(ERROR) << "Error translating syllable_id '" << syllable_id << "'.";
+    return false;
+  }
+  result->append(found->second);
+  result->push_back(' ');
+  return true;
 }
 
 bool UserDictionary::TranslateCodeToString(const Code& code, string* result) {

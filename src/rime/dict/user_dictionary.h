@@ -18,6 +18,7 @@
 #include <rime/component.h>
 #include <rime/dict/user_db.h>
 #include <rime/dict/vocabulary.h>
+#include <algorithm>
 #include <unordered_map>
 
 namespace rime {
@@ -68,7 +69,10 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
       size_t start_pos,
       size_t depth_limit = 0,
       size_t predict_word_from_depth = 0,
-      double initial_credibility = 0.0);
+      double initial_credibility = 0.0,
+      size_t skip_end_below = 0);
+  // skip_end_below > 0：终点小于它的词条不招募（调用方已持有，见
+  // ScriptTranslator 的组句词图跨帧记忆）；遍历本身不变。
   RIME_DLL size_t LookupWords(UserDictEntryIterator* result,
                               const string& input,
                               bool predictive,
@@ -102,6 +106,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   bool Initialize();
   bool FetchTickCount();
   bool TranslateCodeToString(const Code& code, string* result);
+  bool AppendSyllable(SyllableId syllable_id, string* result);
   void DfsLookup(const SyllableGraph& syll_graph,
                  size_t current_pos,
                  const string& current_prefix,
@@ -155,6 +160,33 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   std::unordered_map<string, PendingUpdate>& pending_;
 
   bool BuildCache();
+  // pending_（已提交但尚未并进 cache_ 的词条）的查找索引，见 .cpp 同名注释。
+  // CacheLookup 原先在每个图节点上把 pending_ 整表扫两遍做字符串比较，
+  // 是"用着用着变慢"的主因。
+  struct PendingIndex {
+    std::vector<const PendingUpdate*> items;  // 与 pending_ 的遍历顺序一致
+    std::unordered_map<string, std::vector<size_t>> by_code;
+    std::vector<string> codes;                // 码串升序（判"有没有更长的"）
+    size_t indexed_size = static_cast<size_t>(-1);
+    size_t indexed_buckets = 0;
+  };
+  PendingIndex pending_index_;
+  const PendingIndex& PendingIndexSnapshot();
+  // Lookup 进行期间生效的终点下限（见 Lookup 的 skip_end_below）。
+  size_t skip_end_below_ = 0;
+  // Lookup 进行期间生效的终点下限（见 Lookup 的 skip_end_below）。
+  struct TrieNode {
+    size_t lo = 0;                // cache_ 里以该音节路径为前缀的词条区间 [lo, hi)
+    size_t hi = 0;
+    std::vector<SyllableId> ids;  // 子音节 id 升序，与 children 平行
+    std::vector<int32_t> children;
+  };
+  std::vector<TrieNode> trie_;
+  bool trie_valid_ = false;
+  void BuildTrie();
+  int32_t TrieChild(int32_t node, SyllableId id) const;
+  std::vector<CacheEntry>::iterator LowerBoundByTrie(int32_t child,
+                                                        int32_t parent);
   void CacheLookup(const SyllableGraph& syll_graph,
                    size_t current_pos,
                    const string& current_prefix,

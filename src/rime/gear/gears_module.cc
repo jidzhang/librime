@@ -14,6 +14,7 @@
 #include <rime/gear/chord_composer.h>
 #include <rime/gear/echo_translator.h>
 #include <rime/gear/editor.h>
+#include <rime/gear/en_keep_filter.h>
 #include <rime/gear/fallback_segmentor.h>
 #include <rime/gear/history_translator.h>
 #include <rime/gear/key_binder.h>
@@ -88,6 +89,12 @@ static void rime_gears_initialize() {
   r.Register("cjk_minifier", new Component<CharsetFilter>);  // alias
   r.Register("reverse_lookup_filter", new Component<ReverseLookupFilter>);
   r.Register("single_char_filter", new Component<SingleCharFilter>);
+  // 2026-11-30 Moqi: keep the English word being typed inside the first page
+  // (and in front once it leads). Runs upstream of pagination, where the
+  // product's post-rerank cannot reach. No-op for pinyin-segmentable input.
+  r.Register("en_keep_filter", new Component<EnKeepFilter>);
+  // 2026-12-01 Moqi: auto-space for raw Enter commits (same en_spacer switch).
+  r.Register("en_raw_spacer", new Component<EnRawSpacerProcessor>);
 
   // formatters
   r.Register("shape_formatter", new Component<ShapeFormatter>);

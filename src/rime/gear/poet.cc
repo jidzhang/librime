@@ -223,12 +223,11 @@ struct BeamSearch {
   }
 
   static Line& BestLineToUpdate(State& state, const Line& new_line) {
-    const auto& key = new_line.last_word();
-    return state[key];
+    return state[new_line.entry->text];
   }
 
   static const Line& BestLineInState(const State& final_state,
-                                     Poet::Compare compare) {
+                                     const Poet::Compare& compare) {
     const Line* best = nullptr;
     for (const auto& candidate : final_state) {
       if (!best || compare(*best, candidate.second)) {
@@ -245,17 +244,15 @@ struct DynamicProgramming {
   static void Initiate(State& initial_state) { initial_state = Line::kEmpty; }
 
   static void ForEachCandidate(const State& state,
-                               Poet::Compare compare,
+                               Poet::Compare,
                                UpdateLineCandidate update) {
     update(state);
   }
 
-  static Line& BestLineToUpdate(State& state, const Line& new_line) {
-    return state;
-  }
+  static Line& BestLineToUpdate(State& state, const Line&) { return state; }
 
   static const Line& BestLineInState(const State& final_state,
-                                     Poet::Compare compare) {
+                                     const Poet::Compare&) {
     return final_state;
   }
 };
@@ -280,6 +277,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
     const auto& source_state = states[start_pos];
     const auto update = [this, &states, &sv, start_pos, total_length,
                          &preceding_text, &compare](const Line& candidate) {
+      const string& context =
+          candidate.empty() ? preceding_text : candidate.context();
       for (const auto& ev : sv.second) {
         size_t end_pos = ev.first;
         if (start_pos == 0 && end_pos == total_length)
@@ -293,12 +292,10 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
                    << " entries=" << entries.size()
                    << " head=" << (entries.empty() ? string() : entries.front()->text);
         for (const auto& entry : entries) {
-          const string& context =
-              candidate.empty() ? preceding_text : candidate.context();
           double weight = candidate.weight +
                           Grammar::Evaluate(context, entry->text, entry->weight,
                                             is_rear, grammar_.get());
-          Line new_line{&candidate, entry.get(), end_pos, weight};
+          Line new_line{&candidate, entry.get(), end_pos, weight, 0};
           if (stable_.active()) {
             const auto extended = ExtendStablePrefix(candidate.agree, entry->text);
             new_line.weight += extended.first;
@@ -368,12 +365,18 @@ deque<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
       auto& target_state = states[end_pos];
 
       for (const auto& source_line : source_state) {
+        const string& context =
+            source_line.empty() ? preceding_text : source_line.context();
         for (const auto& entry : entries) {
-          const string& context =
-              source_line.empty() ? preceding_text : source_line.context();
           double weight = source_line.weight +
                           Grammar::Evaluate(context, entry->text, entry->weight,
                                             is_rear, grammar_.get());
+          // A full beam keeps earlier ties. A line below this cutoff also
+          // cannot improve any duplicate already in the beam.
+          if (!target_state.empty() && target_state.size() == beam_width &&
+              weight <= target_state.back().weight) {
+            continue;
+          }
           size_t new_hash = source_line.text_hash;
           for (char c : entry->text) {
             new_hash = new_hash * 31 + c;

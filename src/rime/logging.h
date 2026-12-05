@@ -28,7 +28,9 @@
 //     lower-severity file: INFO receives all messages, WARNING receives
 //     WARNING and above, ERROR receives ERROR and above, and FATAL receives
 //     only FATAL messages.
-//   * All four files and links are created when logging is initialized.
+//   * Each file and link is created when the first matching message is logged.
+//   * A severity file rolls over to a numbered new file once it exceeds the
+//     size cap; log files older than 7 days are purged at startup.
 //   * <app>.INFO, <app>.WARNING, <app>.ERROR and <app>.FATAL link to the
 //     corresponding current file.
 //   * Lines use spdlog's default full pattern, e.g.

@@ -30,8 +30,8 @@ set PLATFORM_TOOLSET=v143
 
 set RR=%~dp0
 set PROJ=%RR%..
-set EVAL=%PROJ%\eval-workspace
-set CORPUS=%PROJ%\..\windows-ime-bench\corpus
+set EVAL=%PROJ%\MoqiIME-docs\eval-workspace
+set CORPUS=%PROJ%\windows-ime-bench\corpus
 set PINYIN=%PROJ%\..\google-input-tools\reference\pinyin-data\pinyin.txt
 set PROFILE=%RR%pgo-profile
 set BACKUP=%PROJ%\pgo-backup
@@ -210,11 +210,17 @@ rem pgort140.dll left there by the x64 stage and fails with
 rem "%1 is not a valid Win32 application" (2026-11-06: all 4 cells died
 rem this way; only perkey survived because it shared the dir).
 if not exist "%X86TRAIN%" mkdir "%X86TRAIN%"
-if exist "%X86TRAIN%\data" rmdir "%X86TRAIN%\data"
-mklink /J "%X86TRAIN%\data" "%EVAL%\data" >nul
-if errorlevel 1 (set FAILMSG=failed to link %X86TRAIN%\data & goto :fail)
+rem HGFS (VMware share) does not support junctions; train against the real
+rem data dir directly, same as the x64 stages do.
+set DATADIR=%EVAL%\data
 copy /y "%RR%build-x86\bin\Release\rime.dll" "%X86TRAIN%\rime.dll" >nul
+rem Go hosts resolve the engine dll as parent-of-data (%DATADIR%=%EVAL%\data),
+rem so the instrumented x86 dll must also sit at %EVAL%\rime.dll during the
+rem x86 training cells - same contract the x64 stages rely on. Stage 7
+rem restores the production x64 dll to that spot afterwards.
+copy /y "%RR%build-x86\bin\Release\rime.dll" "%EVAL%\rime.dll" >nul
 copy /y "%PGORT32%" "%X86TRAIN%\pgort140.dll" >nul
+del /q "%EVAL%\rime*.pgc" >nul 2>&1
 del /q "%X86TRAIN%\rime*.pgc" >nul 2>&1
 rem Remove the stale host from the old location (built to eval root by
 rem older script versions; it loads the wrong-arch pgort and always dies).
@@ -234,7 +240,7 @@ if not exist "%X86TRAIN%\eval-sentences-x86.exe" (
   if not "!GOBUILDRC!"=="0" (set FAILMSG=x86 training host build failed; check Go toolchain & goto :fail)
 )
 set HOSTEXE=%X86TRAIN%\eval-sentences-x86.exe
-set DATADIR=%X86TRAIN%\data
+rem DATADIR already set to %EVAL%\data above (HGFS cannot host junctions)
 set ARCHTAG=x86
 call :train_cell on zhihu120
 call :train_cell off zhihu120
@@ -258,8 +264,9 @@ if exist "%X86TRAIN%\probe-perkey-x86.exe" (
   echo   training: x86 perkey ...
   "%X86TRAIN%\probe-perkey-x86.exe" "%EVAL%\users\pgotrain-%ARCHTAG%-perkey" "%DATADIR%" 120 >> "%LOG%" 2>&1
 )
-if not exist "%X86TRAIN%\rime*.pgc" (set FAILMSG=no x86 .pgc generated; x86 host did not exercise the dll & goto :fail)
-copy /y "%X86TRAIN%\rime*.pgc" "%RR%build-x86\bin\Release\" >nul
+if not exist "%EVAL%\rime*.pgc" (if not exist "%X86TRAIN%\rime*.pgc" (set FAILMSG=no x86 .pgc generated; x86 host did not exercise the dll & goto :fail))
+if exist "%EVAL%\rime*.pgc" copy /y "%EVAL%\rime*.pgc" "%RR%build-x86\bin\Release\" >nul
+if exist "%X86TRAIN%\rime*.pgc" copy /y "%X86TRAIN%\rime*.pgc" "%RR%build-x86\bin\Release\" >nul
 if not exist "%PROFILE%\x86" mkdir "%PROFILE%\x86"
 copy /y "%RR%build-x86\bin\Release\rime.pgd" "%PROFILE%\x86\" >nul
 copy /y "%RR%build-x86\bin\Release\rime*.pgc" "%PROFILE%\x86\" >nul

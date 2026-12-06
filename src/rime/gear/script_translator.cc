@@ -401,6 +401,7 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
       enable_word_completion_ = enable_completion_;
     }
     config->GetInt(name_space_ + "/max_homophones", &max_homophones_);
+    config->GetDouble(name_space_ + "/exact_match_bias", &exact_match_bias_);
     config->GetBool(name_space_ + "/abbrev_sentences", &abbrev_sentences_);
     config->GetDouble(name_space_ + "/sentence_quality_boost",
                       &sentence_quality_boost_);
@@ -811,6 +812,14 @@ bool ScriptTranslation::EvaluateWithGraph(Dictionary* dict,
   if (!phrase_ && !user_phrase_)
     return false;
 
+  // 精确读音加成：只在本帧每个音节都打完、且有补全候选同台时生效。
+  if (phrase_ && translator_->exact_match_bias() != 0. && predict_word &&
+      syllabifier_->IsAllNormalSyllables()) {
+    auto exact = phrase_->find(consumed);
+    if (exact != phrase_->end()) {
+      exact->second.SetExactMatchBias(translator_->exact_match_bias());
+    }
+  }
   if (phrase_)
     phrase_iter_ = phrase_->rbegin();
   if (user_phrase_)

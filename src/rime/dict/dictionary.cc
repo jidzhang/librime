@@ -28,6 +28,8 @@ struct Chunk {
   size_t matching_code_size = 0;
   double credibility = 0.0;
   double quality_len = 0.0;
+  // 头部比较时的对数权重加成（精确读音加成，2026-12-06）；不写入 DictEntry。
+  double rank_bias = 0.0;
 
   Chunk() = default;
   Chunk(Table* t,
@@ -89,8 +91,10 @@ static int compare_head_entries(const Chunk& a, const Chunk& b) {
   if (a_remaining != b_remaining)
     return a_remaining < b_remaining ? -1 : 1;
   // by weight desc
-  const double a_weight = a.credibility + a.entries[a.cursor].weight;
-  const double b_weight = b.credibility + b.entries[b.cursor].weight;
+  const double a_weight =
+      a.credibility + a.rank_bias + a.entries[a.cursor].weight;
+  const double b_weight =
+      b.credibility + b.rank_bias + b.entries[b.cursor].weight;
   if (a_weight > b_weight)
     return -1;
   if (a_weight < b_weight)
@@ -187,6 +191,21 @@ void DictEntryIterator::Sort() {
                    dictionary::chunk_visited_later);
   }
   query_result_->is_heap = true;
+}
+
+void DictEntryIterator::SetExactMatchBias(double bias) {
+  if (bias == 0.0) return;
+  for (auto& chunk : query_result_->chunks) {
+    // 只有整条路径零罚分的块才是"读音与输入完全一致"：补全/简拼边带
+    // log(0.5)、模糊边 log(0.5)、纠错边 log(0.01)，credibility < 0 一律不加。
+    if (chunk.is_exact_match() && chunk.credibility >= 0.0) {
+      chunk.rank_bias = bias;
+    }
+  }
+  // 头部次序变了：缓存条目与堆都要重来。
+  entry_.reset();
+  query_result_->is_heap = false;
+  Sort();
 }
 
 void DictEntryIterator::AddFilter(DictEntryFilter filter) {

@@ -152,6 +152,7 @@ class ScriptTranslator : public Translator,
   double typo_second_pass_compete_floor() const {
     return typo_second_pass_compete_floor_;
   }
+  double exact_match_bias() const { return exact_match_bias_; }
   int max_word_length() const { return max_word_length_; }
   int core_word_length() const;
   Projection* canonicalizer() const { return canonicalizer_.get(); }
@@ -176,6 +177,13 @@ class ScriptTranslator : public Translator,
   double typo_second_pass_compete_floor_ = -1;
   int max_homophones_ = 1;
   int spelling_hints_ = 0;
+  // 精确读音加成（translator/exact_match_bias，对数权重，默认 ln 15，0 = 关）：
+  // 输入每个音节都打完时，读音与输入完全一致的整词在词候选里按
+  // weight+bias 排序，读音更长的补全候选不加。补全候选原本靠词频就能
+  // 压过精确词（ganji：干净/赶紧 压 感激/赶集），bias 把精确词提上来；
+  // 词频差超过 e^bias 时补全词仍然在前（gengxi：更新 不输 更细）。
+  // 只作用于系统词典候选，不写入词条 weight：组句、quality、纠错二遍竞争不变。
+  double exact_match_bias_ = 2.708050201102210;
   int max_word_length_ = 0;
   int core_word_length_ = 0;
   bool always_show_comments_ = false;

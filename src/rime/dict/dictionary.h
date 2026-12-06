@@ -34,6 +34,8 @@ class RIME_DLL DictEntryIterator : public DictEntryFilterBinder {
 
   void AddChunk(dictionary::Chunk&& chunk);
   void Sort();
+  // 整段精确匹配的块在头部比较时加 rank_bias（对数权重），补全块不加。
+  void SetExactMatchBias(double bias);
   void AddFilter(DictEntryFilter filter) override;
   an<DictEntry> Peek();
   bool Next();

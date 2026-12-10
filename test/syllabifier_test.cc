@@ -215,6 +215,151 @@ TEST_F(RimeSyllabifierTest, TrimBothLeadingAndTrailingDelimiters) {
   EXPECT_EQ(0.0, sp[0].credibility);
 }
 
+// IsNormalPinyinPrefix 是容错闸门的"输入是否合法全拼"判据（二遍质量门、
+// 首遍纠错放行、词首删除边都看它）。分隔符不消耗语音，可达性必须传过去，
+// 与 BuildSyllableGraph 同口径——2026-12-09 前在分隔符处断了可达性，
+// 两个以上分隔符的整串被判成非法，首遍灌进几百个纠错候选。
+TEST_F(RimeSyllabifierTest, NormalPrefixAcrossDelimiters) {
+  Syllabifier s("'");
+  // 以下每条旧实现都判 false：尾部 trie 从旧节点走到死路
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang'an'na", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chan'gan'na", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang'gan'han'na", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("'chang'an", *prism_));
+}
+
+TEST_F(RimeSyllabifierTest, NormalPrefixDelimiterEdges) {
+  Syllabifier s("'");
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang'an", *prism_));    // 单分隔符
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang''an", *prism_));   // 连续分隔符
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang'an'", *prism_));   // 尾随分隔符
+  // 末音节打了一半：仍是合法前缀（单字母音节只许在末尾补全位）
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chan'gan'a", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chan'gan'g", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang'an'n", *prism_));
+  // 段间单字母音节是完整音节：尾部游标必须跨分隔符重置（2026-12-10 复审：
+  // 原实现从 'a' 的节点继续走 'han'，"ah" 死路误判非法前缀）
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chan'a'han", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chan'a'gan", *prism_));
+}
+
+TEST_F(RimeSyllabifierTest, NormalPrefixRejectsBrokenInput) {
+  Syllabifier s("'");
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("xan", *prism_));
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("chan'x", *prism_));
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("chan'ga'x", *prism_));
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("chang'a'x", *prism_));
+  // 无分隔符时单字母夹在中间不算完整音节（womn 防误判）
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("ahan", *prism_));
+}
+
+// 不带分隔符的输入走原路径，判据一字不变。
+TEST_F(RimeSyllabifierTest, NormalPrefixWithoutDelimiterUnchanged) {
+  Syllabifier s("'");
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("changan", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("chang", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("tuan", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("anhan", *prism_));
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("hana", *prism_));      // 尾部单字母
+  EXPECT_TRUE(s.IsNormalPinyinPrefix("changg", *prism_));    // 还在打字
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("chx", *prism_));
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("hangz", *prism_));
+  EXPECT_FALSE(s.IsNormalPinyinPrefix("nahangx", *prism_));
+}
+
+// 纠错边统计：图上带 is_correction 的拼写数。
+static size_t CountCorrectionEdges(const SyllableGraph& g) {
+  size_t n = 0;
+  for (const auto& from : g.edges) {
+    for (const auto& to : from.second) {
+      for (const auto& sp : to.second) {
+        if (sp.second.is_correction)
+          ++n;
+      }
+    }
+  }
+  return n;
+}
+
+// 开满四条纠错边（与产品同款 credibility，窗口 4）的切分器。
+static Syllabifier CorrectionalSyllabifier() {
+  Syllabifier s("'");
+  s.SetCorrectionScanWindow(4);
+  s.EnableTranspose(-8);
+  s.EnableDeletion(-8);
+  s.EnableSubstitution(-8);
+  s.EnableInsertion(-8);
+  return s;
+}
+
+// 2026-12-09（洗脑式案）：用户用分隔符亲手隔开、且本身读得通的音节照字面
+// 走，不生成任何纠错边。xi'an'shi 的 an 被换位边读成 na，两字母简拼再展开
+// 出 nao，词库现成的"洗脑式"排到第 2；分隔符是用户打的音节边界，引擎不该
+// 再替用户猜。
+TEST_F(RimeSyllabifierTest, NoCorrectionEdgesInLiteralDelimitedSegments) {
+  Syllabifier s = CorrectionalSyllabifier();
+  SyllableGraph g;
+  s.BuildSyllableGraph("chan'gan", *prism_, &g);
+  EXPECT_EQ(g.input_length, g.interpreted_length);
+  // 正常切分仍在：chan/chang + gan
+  ASSERT_NE(g.edges[0].find(5), g.edges[0].end());
+  ASSERT_NE(g.edges.find(5), g.edges.end());
+  ASSERT_NE(g.edges[5].find(8), g.edges[5].end());
+  EXPECT_EQ(0u, CountCorrectionEdges(g));
+}
+
+// 段读不通（真打错了）照旧纠错：删除边把 hhan 救成 han。
+TEST_F(RimeSyllabifierTest, CorrectionEdgesSurviveInBrokenDelimitedSegment) {
+  Syllabifier s = CorrectionalSyllabifier();
+  SyllableGraph g;
+  s.BuildSyllableGraph("hhan'gan", *prism_, &g);
+  EXPECT_GT(CountCorrectionEdges(g), 0u);
+  // 右段 gan 读得通：它的位置上不许有纠错边。先钉住 gan 的正常边存在，
+  // 防止"右段整体无边"的回归从这里空过。
+  ASSERT_NE(g.edges.find(5), g.edges.end());
+  ASSERT_NE(g.edges[5].find(8), g.edges[5].end());
+  for (const auto& from : g.edges) {
+    if (from.first < 5) {
+      continue;
+    }
+    for (const auto& to : from.second) {
+      for (const auto& sp : to.second) {
+        EXPECT_FALSE(sp.second.is_correction) << "edge [" << from.first << ","
+                                              << to.first << ")";
+      }
+    }
+  }
+}
+
+// 镜像方向固化（2026-12-10 复审 C1）：换位错字 + 亲手分隔符也照字面——
+// "tu'na" 里 na 本身读得通，tu↔an 的换位救援被字面段规则抑制是设计意图
+// （用户隔开的就是 na；未加分隔符的 "tuna" 照旧纠错）。
+TEST_F(RimeSyllabifierTest, LiteralSegmentsSuppressTransposeRescue) {
+  Syllabifier s = CorrectionalSyllabifier();
+  SyllableGraph g;
+  s.BuildSyllableGraph("tu'na", *prism_, &g);
+  EXPECT_EQ(0u, CountCorrectionEdges(g));
+  // 正常读法仍在：tu + na
+  ASSERT_FALSE(g.edges[0].end() == g.edges[0].find(3));
+  ASSERT_NE(g.edges[3].find(5), g.edges[3].end());
+  // 被抑制的换位读法 an 不出现在任何边上
+  for (const auto& from : g.edges) {
+    for (const auto& to : from.second) {
+      EXPECT_EQ(to.second.find(syllable_id_["an"]), to.second.end())
+          << "edge [" << from.first << "," << to.first << ")";
+    }
+  }
+}
+
+// 不加分隔符的输入容错完全不变：chan 的删除边照常生成。
+TEST_F(RimeSyllabifierTest, UndelimitedInputKeepsCorrectionEdges) {
+  Syllabifier s = CorrectionalSyllabifier();
+  SyllableGraph g;
+  s.BuildSyllableGraph("chan", *prism_, &g);
+  EXPECT_GT(CountCorrectionEdges(g), 0u);
+}
+
 class CanonicalizeSyllabifierTest : public ::testing::Test {
  protected:
   void SetUp() override {

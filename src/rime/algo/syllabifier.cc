@@ -53,6 +53,31 @@ bool SpellingIsNormal(Prism& prism, int value) {
   }
   return false;
 }
+
+// 段 [s,e) 能否被全拼音节完整覆盖。可达性与 IsNormalPinyinPrefix 同款，但
+// 判定目标不同：这里看"整段读通"，单字母音节 a/o/e/m/n 允许参与——用户隔
+// 开的 'a' 就是完整音节；IsNormalPinyinPrefix 的单字母限制只服务"还在打
+// 字"的前缀判定，两处语义不同，不共用。
+// 前置：[s,e) 内无分隔符（调用方由 find_first_* 的段切分保证）。
+bool SegmentReadsThrough(const string& input, size_t s, size_t e,
+                         Prism& prism) {
+  vector<char> reach(e - s + 1, 0);
+  reach[0] = 1;
+  vector<Prism::Match> matches;
+  for (size_t i = 0; i + s < e; ++i) {
+    if (!reach[i])
+      continue;
+    matches.clear();
+    prism.CommonPrefixSearch(std::string_view(input).substr(s + i, e - s - i),
+                             &matches);
+    for (const auto& m : matches) {
+      if (!SpellingIsNormal(prism, m.value))
+        continue;
+      reach[i + m.length] = 1;
+    }
+  }
+  return reach[e - s] != 0;
+}
 }  // namespace
 
 bool Syllabifier::IsNormalPinyinPrefix(const string& input, Prism& prism) {
@@ -68,36 +93,39 @@ bool Syllabifier::IsNormalPinyinPrefix(const string& input, Prism& prism) {
     if (!reach[i])
       continue;
     farthest = i;
-    while (i + 1 < n && delimiters_.find(input[i + 1]) != string::npos &&
-           reach[i + 1]) {
-      // 分隔符不消耗语音，直接继承可达性
-      reach[i + 1] = 1;
-      ++i;
-      farthest = i;
-    }
-    if (delimiters_.find(input[i]) != string::npos)
-      continue;
+    // 分隔符不消耗语音，可达性经分隔符传给后面的音节；分隔符本身不是
+    // 覆盖点，不置 reach（2026-12-09 前在分隔符处直接 continue，可达性
+    // 断传，两个以上分隔符的整串被判非法全拼前缀——许 第 8 → 第 537 位）。
+    const size_t begin_pos = input.find_first_not_of(delimiters_, i);
+    if (begin_pos == string::npos)
+      continue;  // 尾随分隔符：后面没有音节可匹配
     matches.clear();
-    prism.CommonPrefixSearch(std::string_view(input).substr(i), &matches);
+    prism.CommonPrefixSearch(std::string_view(input).substr(begin_pos),
+                             &matches);
     for (const auto& m : matches) {
       // 单字母音节（a/o/e/m/n）不能当"完整音节"用：否则 womn（我们漏打）
       // 会被读成 wo+m+n 而判成"还在打字"。它只允许出现在末尾补全位。
-      if (m.length < 2 || i + m.length > n)
+      if (m.length < 2 || begin_pos + m.length > n)
         continue;
       if (!SpellingIsNormal(prism, m.value))
         continue;
-      reach[i + m.length] = 1;
+      reach[begin_pos + m.length] = 1;
     }
   }
   if (reach[n])
     return true;  // 整串就是合法全拼
   // 尾巴是否为某个全拼音节的前缀：Darts traverse 的 key_pos 是入出参
   // （调用后推进到 length），必须用独立游标，不能把循环变量传进去。
+  // 2026-12-10 复审：分隔符处重置游标——每段各自从根走，与字面段判定同
+  // 口径。原先不重置，"chan'a'han" 这类段间带单字母音节的整串从 'a' 的
+  // 节点续走 "han" 撞死路，被误判非法前缀（二遍白跑、闸门口径分裂）。
   auto& trie = prism.trie();
   size_t node = 0;
   for (size_t i = farthest; i < n; ++i) {
-    if (delimiters_.find(input[i]) != string::npos)
+    if (delimiters_.find(input[i]) != string::npos) {
+      node = 0;
       continue;
+    }
     size_t pos = i;
     if (trie.traverse(input.c_str(), node, pos, i + 1) == -2)
       return false;  // 无路径：不可能是任何音节的前缀
@@ -112,6 +140,44 @@ int Syllabifier::BuildSyllableGraph(const string& input,
   found_normal_vertex_ = false;
   if (input.empty())
     return 0;
+
+  // 2026-12-09（洗脑式案）：用户用分隔符亲手隔开、且整段读得通的段照字面
+  // 走——段内位置不生成任何纠错边（换位/多打/错键/漏打/词首删除/断裂首遍/
+  // 纠错器）。xi'an'shi 的 an 被换位边读成 na，两字母简拼再展开出 nao，
+  // 词库现成的"洗脑式"(xi nao shi) 就排到第 2；分隔符是用户亲手打的音节
+  // 边界，引擎不该再替用户猜。无分隔符的整串两端不算"被分隔符定界"，正常
+  // 打字的容错完全不受影响；段读不通（真打错了）照旧纠错。
+  // 注：拼写经 canonicalize 重排的方案（宫保类和弦码）原始串读不通，不判
+  // 字面（维持旧行为）。literal[p] = p 所在段满足上述条件。
+  // 2026-12-10 复审：无纠错消费者的调用点（reverse_lookup 等）不付预扫。
+  // 契约：correction_enabled/correction_possible 必须枚举下面所有
+  // "X && !literal_here" 的 X——新增纠错边源时两处同步加，否则新边在
+  // 用户分隔符段内漏杀（洗脑式复发）。
+  const size_t n = input.length();
+  const bool correction_enabled =
+      corrector_ || enable_transpose_ || enable_deletion_ ||
+      enable_substitution_ || enable_insertion_;
+  const bool correction_possible = correction_enabled ||
+                                   enable_word_initial_deletion_ ||
+                                   degenerate_first_pass_;
+  vector<char> literal(n, 0);
+  if (correction_possible) {
+    // 步进必须从 seg_end 起搜（12-10 复审险些埋雷：写成从 seg 搜则 seg
+    // 永不前进，带纠错配置的 BuildSyllableGraph 死循环）。
+    size_t seg = input.find_first_not_of(delimiters_);
+    while (seg != string::npos) {
+      size_t seg_end = input.find_first_of(delimiters_, seg);
+      if (seg_end == string::npos)
+        seg_end = n;
+      // seg>0 时 seg-1 必为分隔符（find_first_not_of 跳过段首），
+      // 加上段尾分隔符即"被分隔符定界"。
+      if ((seg > 0 || seg_end < n) &&
+          SegmentReadsThrough(input, seg, seg_end, prism)) {
+        std::fill(literal.begin() + seg, literal.begin() + seg_end, 1);
+      }
+      seg = input.find_first_not_of(delimiters_, seg_end);
+    }
+  }
 
   size_t farthest = 0;
   VertexQueue queue;
@@ -150,6 +216,11 @@ int Syllabifier::BuildSyllableGraph(const string& input,
     set<pair<SyllableId, size_t>> exact_matches;
     std::string_view current_input(input.data() + begin_pos,
                                    input.length() - begin_pos);
+    // 纠错边只重解释剩余输入的第一段（前缀搜索过不了分隔符，min_len 又要求
+    // 盖住变体位），故按 begin_pos 查段即可。顶点若落在段中间（缩写边中
+    // 点），其所在段向前延伸，literal[begin_pos] 覆盖的仍是变体位置所在的
+    // 那一段。
+    const bool literal_here = begin_pos < n && literal[begin_pos] != 0;
     if (canonicalizer_) {
       const size_t limit =
           (std::min)(current_input.length(), prism.max_key_length());
@@ -168,9 +239,6 @@ int Syllabifier::BuildSyllableGraph(const string& input,
     } else {
       prism.CommonPrefixSearch(current_input, &matches);
     }
-    bool correction_enabled = corrector_ || enable_transpose_ ||
-                              enable_deletion_ || enable_substitution_ ||
-                              enable_insertion_;
     if (correction_enabled) {
       for (auto& m : matches) {
         exact_matches.insert({m.value, m.length});
@@ -196,7 +264,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
       else if (vertex_ge2_normal)
         found_normal_vertex_ = true;
     }
-    if (corrector_) {
+    if (corrector_ && !literal_here) {
       Corrections corrections;
       corrector_->ToleranceSearch(prism, string{current_input}, &corrections,
                                   5);
@@ -244,7 +312,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
       correction_values.emplace(m.value, credibility);
       matches.push_back(m);
     };
-    if (enable_transpose_) {
+    if (enable_transpose_ && !literal_here) {
       // 换位：相邻两字符互换，匹配须覆盖被换的两字符（>= i+2）。
       for (size_t i = 0; i + 1 < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
         if (current_input[i] == current_input[i + 1] ||
@@ -256,7 +324,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
         add_correction_edge(key, i + 2, 0, transpose_credibility_);
       }
     }
-    if (enable_deletion_) {
+    if (enable_deletion_ && !literal_here) {
       // 多打一个键：删去第 i 位后搜索，边多消费一个原字符（+1）。
       // 匹配须 >=2 且越过删除点，否则单字母音节会产出垃圾边（实测 +89%）。
       for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
@@ -268,7 +336,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
                             deletion_credibility_);
       }
     }
-    if (enable_substitution_) {
+    if (enable_substitution_ && !literal_here) {
       // 打错键：第 i 位换成物理邻键。邻键表按小写索引，非字母键跳过。
       for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
         if (current_input[i] < 'a' || current_input[i] > 'z' ||
@@ -283,7 +351,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
         }
       }
     }
-    if (enable_insertion_) {
+    if (enable_insertion_ && !literal_here) {
       // 漏打一个字母：第 i 位插入任一字母后搜索，插入字符不消耗原输入（-1）。
       for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
         if (delimiters_.find(current_input[i]) != string::npos)
@@ -295,7 +363,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
         }
       }
     }
-    if (enable_word_initial_deletion_ && begin_pos == 0) {
+    if (enable_word_initial_deletion_ && begin_pos == 0 && !literal_here) {
       // 整串是否合法全拼前缀只算一次（合法=用户在正常打全拼，不怀疑
       // 首字母；放行该边在合法全拼上会拉低整句准确率）。
       if (!wid_normal_prefix_checked_) {
@@ -326,7 +394,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
         // 首遍放行：与二遍的 enable_deletion/substitution/insertion 逻辑
         // 相同，只是发生在首遍（correction_values 先到先得不会覆盖已有的
         // 换位边惩罚——换位优先级更高，这是设计意图）。
-        if (has_degenerate_del_ && !enable_deletion_) {
+        if (has_degenerate_del_ && !enable_deletion_ && !literal_here) {
           for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
             if (delimiters_.find(current_input[i]) != string::npos)
               continue;
@@ -336,7 +404,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
                                 degenerate_del_cred_);
           }
         }
-        if (has_degenerate_sub_ && !enable_substitution_) {
+        if (has_degenerate_sub_ && !enable_substitution_ && !literal_here) {
           for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
             if (current_input[i] < 'a' || current_input[i] > 'z' ||
                 delimiters_.find(current_input[i]) != string::npos)
@@ -350,7 +418,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
             }
           }
         }
-        if (has_degenerate_ins_ && !enable_insertion_) {
+        if (has_degenerate_ins_ && !enable_insertion_ && !literal_here) {
           for (size_t i = 0; i < current_input.size() && i < static_cast<size_t>(correction_scan_window_); ++i) {
             if (delimiters_.find(current_input[i]) != string::npos)
               continue;
@@ -469,7 +537,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
   }
   const bool abbrev_rescue_enabled =
       !whole_input_single_normal && !tail_letter_is_normal_syllable;
-  for (int i = farthest - 1; i >= 0; --i) {
+  for (int i = static_cast<int>(farthest) - 1; i >= 0; --i) {
     if (graph->vertices.find(i) == graph->vertices.end())
       continue;
     // remove stale edges

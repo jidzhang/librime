@@ -1,5 +1,7 @@
 build/
 build-static/
+build-test/
+build-test-deps/
 debug/
 dist/
 data/*

@@ -175,7 +175,7 @@ if %SKIP_TRAIN%==1 (
   copy /y "%PROFILE%\x64\rime*.pgc" "%RR%build\bin\Release\" >nul
   call :build_x64
   if errorlevel 1 (set FAILMSG=x64 PGO build skip-train failed & goto :fail)
-  call :check_pgo "%CLOG%"
+  call :check_pgo "%LOG64%"
   if errorlevel 1 (set FAILMSG=x64 link did not consume .pgc profile data & goto :fail)
   echo OK: x64 optimized rime.dll
 )
@@ -285,7 +285,7 @@ if %SKIP_TRAIN%==1 (
   copy /y "%PROFILE%\x86\rime*.pgc" "%RR%build-x86\bin\Release\" >nul
   call :build_x86
   if errorlevel 1 (set FAILMSG=x86 PGO build skip-train failed & goto :fail)
-  call :check_pgo "%CLOG%"
+  call :check_pgo "%LOG86%"
   if errorlevel 1 (set FAILMSG=x86 link did not consume .pgc profile data & goto :fail)
   echo OK: x86 optimized rime.dll
   goto :verify
@@ -390,6 +390,9 @@ exit /b %ERRORLEVEL%
 
 :check_pgo
 rem %1 = log file. The linker prints one ".pgc" merge line per profile file.
+rem Callers inside a parenthesized if-block must pass the LOG64/LOG86 constant,
+rem not %CLOG%: the block is parsed before the subroutine sets CLOG, so the
+rem check would read an empty name and fail (2026-12-09 --skip-train false alarm).
 findstr /c:".pgc" "%~1" >nul
 exit /b %ERRORLEVEL%
 
